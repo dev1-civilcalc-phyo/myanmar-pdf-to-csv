@@ -1,0 +1,6 @@
+streamlit
+pandas
+pymupdf
+Pillow
+google-genai
+pydantic
