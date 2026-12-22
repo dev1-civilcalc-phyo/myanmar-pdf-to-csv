@@ -59,8 +59,13 @@ def pdf_page_to_pil(pdf_bytes: bytes, page_index: int, dpi: int = 200) -> Image.
     doc.close()
     return img
 
-def extract_table_from_image(client: genai.Client, image: Image.Image) -> list[dict]:
-    """Use Gemini Vision to accurately OCR Burmese table and unmerge cells."""
+def extract_table_from_image(
+    client: genai.Client,
+    image: Image.Image,
+    max_retries: int = 4,
+    base_delay: float = 2.0,
+) -> list[dict]:
+    """Use Gemini Vision to accurately OCR Burmese table with retry on 503/rate limits."""
     prompt = """
 You are an expert OCR and data extraction system for Myanmar Unicode government land tax tables.
 Extract EVERY row from the table in this image into structured JSON.
@@ -83,35 +88,48 @@ CRITICAL RULES:
    - rate_per_sqft: ၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်စတုရန်းပေ သတ်မှတ်တန်ဖိုး
    - remark: မှတ်ချက်
 """
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=[image, prompt],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=PageTableData,
-            temperature=0.0,
-        ),
-    )
-    data = json.loads(response.text)
-    rows = data.get("rows", [])
-    
-    # Map to exact 11 Burmese column names
-    mapped_rows = []
-    for r in rows:
-        mapped_rows.append({
-            EXACT_COLUMNS[0]: r.get("serial_no", ""),
-            EXACT_COLUMNS[1]: r.get("region_state", ""),
-            EXACT_COLUMNS[2]: r.get("township", ""),
-            EXACT_COLUMNS[3]: r.get("city", ""),
-            EXACT_COLUMNS[4]: r.get("ward_village", ""),
-            EXACT_COLUMNS[5]: r.get("category", ""),
-            EXACT_COLUMNS[6]: r.get("road_name", ""),
-            EXACT_COLUMNS[7]: r.get("road_status", ""),
-            EXACT_COLUMNS[8]: r.get("rate_per_acre", ""),
-            EXACT_COLUMNS[9]: r.get("rate_per_sqft", ""),
-            EXACT_COLUMNS[10]: r.get("remark", ""),
-        })
-    return mapped_rows
+    last_err = None
+    for attempt in range(max_retries):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=[image, prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=PageTableData,
+                    temperature=0.0,
+                ),
+            )
+            data = json.loads(response.text)
+            rows = data.get("rows", [])
+
+            mapped_rows = []
+            for r in rows:
+                mapped_rows.append({
+                    EXACT_COLUMNS[0]: r.get("serial_no", ""),
+                    EXACT_COLUMNS[1]: r.get("region_state", ""),
+                    EXACT_COLUMNS[2]: r.get("township", ""),
+                    EXACT_COLUMNS[3]: r.get("city", ""),
+                    EXACT_COLUMNS[4]: r.get("ward_village", ""),
+                    EXACT_COLUMNS[5]: r.get("category", ""),
+                    EXACT_COLUMNS[6]: r.get("road_name", ""),
+                    EXACT_COLUMNS[7]: r.get("road_status", ""),
+                    EXACT_COLUMNS[8]: r.get("rate_per_acre", ""),
+                    EXACT_COLUMNS[9]: r.get("rate_per_sqft", ""),
+                    EXACT_COLUMNS[10]: r.get("remark", ""),
+                })
+            return mapped_rows
+
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if ("503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str) and attempt < max_retries - 1:
+                sleep_time = base_delay * (2 ** attempt)  # 2s, 4s, 8s
+                time.sleep(sleep_time)
+                continue
+            raise
+
+    raise last_err
 
 # --- Main UI ---
 st.title("📄 PDF to CSV OCR App (မြန်မာစာ ဇယားကွက်ပြောင်းစနစ်)")
