@@ -1,3 +1,4 @@
 tesseract-ocr
 tesseract-ocr-mya
 poppler-utils
+libgl1
