@@ -1,232 +1,177 @@
-import io
-import re
-import pandas as pd
-import pdfplumber
 import streamlit as st
+import pdfplumber
+import pandas as pd
+import pytesseract
+from pdf2image import convert_from_bytes
+import re
+import io
 
-EXPECTED_COLUMNS = [
-    "စဉ်",
-    "တိုင်းဒေသကြီး/ပြည်နယ်",
-    "မြို့နယ်",
-    "မြို့",
-    "ရပ်ကွက်/ကျေးရွာ",
-    "အမျိုးအစား",
-    "လမ်း",
-    "လမ်းအမည်သတ်မှတ်ချက်",
-    "၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်ဧက သတ်မှတ်တန်ဖိုး",
-    "၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်စတုရန်းပေ သတ်မှတ်တန်ဖိုး",
-    "မှတ်ချက်",
+# သတ်မှတ်ထားသော Column အမည်များ (အတိအကျ)
+TARGET_COLUMNS = [
+    "စဉ် (Serial no.)",
+    "တိုင်းဒေသကြီး/ပြည်နယ် (Region/State)",
+    "မြို့နယ် (Township)",
+    "မြို့ (City/Sub-township)",
+    "ရပ်ကွက်/ကျေးရွာ (Ward/Village)",
+    "အမျိုးအစား (Category/Type)",
+    "လမ်း (Road/Street name)",
+    "လမ်းအမည်သတ်မှတ်ချက် (Road designation/status)",
+    "၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်ဧက သတ်မှတ်တန်ဖိုး (Rate per acre)",
+    "၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်စတုရန်းပေ သတ်မှတ်တန်ဖိုး (Rate per sq. ft.)",
+    "မှတ်ချက် (Remark)"
 ]
 
-# မိမိစစ်ဆေးတွေ့ရှိသော မှားနေသောစာသား/အက္ခရာများကို မှန်ကန်သောစာသားဖြင့် အစားထိုးရန် Dictionary
-# လိုအပ်သလို ထပ်တိုးထည့်သွင်းနိုင်ပါသည်
-REPLACEMENTS = {
-    "\u200b": "",
-    "\u200c": "",
-    "\u200d": "",
-    "\ufeff": "",
-    # နမူနာ အစားထိုးမှုများ (မိမိဒေတာအရ ထပ်တိုးပါ)
-    "တိုင်းေဒသ\ue1b7ကီး/ ြပည်နယ်": "တိုင်းဒေသကြီး/ပြည်နယ်",
-    "ရန်ကုန်တိုင်း ေဒသ\ue1b7ကီး": "ရန်ကုန်တိုင်းဒေသကြီး",
-    "ရန်ကုန်တိုင်းေဒသ\ue1b7ကီး": "ရန်ကုန်တိုင်းဒေသကြီး",
-    "\ue1b6မိ\ue2f1င်": "မြို့",
-    "\ue1b6မ\ue2f1ိ\ue137": "မြို့",
-}
+# Forward-fill လုပ်ရမည့် Merged Cell Columns များ
+FFILL_COLS = [
+    "စဉ် (Serial no.)",
+    "တိုင်းဒေသကြီး/ပြည်နယ် (Region/State)",
+    "မြို့နယ် (Township)",
+    "မြို့ (City/Sub-township)",
+    "ရပ်ကွက်/ကျေးရွာ (Ward/Village)",
+    "အမျိုးအစား (Category/Type)"
+]
 
-
-def clean_myanmar_text(text: str) -> str:
+def clean_cell_text(text):
+    """Cell အတွင်းရှိ မလိုအပ်သော newline နှင့် space များကို သန့်ရှင်းခြင်း"""
     if text is None:
         return ""
-    s = str(text)
+    text = str(text).strip()
+    text = re.sub(r'\s+', ' ', text)
+    return text
 
-    # 1. Dictionary ဖြင့် အစားထိုးခြင်း (အရှည်ဆုံး စာသားကို အရင်အစားထိုးရန် length အလိုက် စီသည်)
-    for wrong, right in sorted(REPLACEMENTS.items(), key=lambda x: len(x[0]), reverse=True):
-        s = s.replace(wrong, right)
-
-    # 2. Line break နှင့် ပိုနေသော space များကို ညှိခြင်း
-    s = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    s = re.sub(r"[ \t]+", " ", s).strip()
-
-    # 3. ကွင်းစ/ကွင်းပိတ် ဘေးမှ ပိုနေသော space များ ညှိခြင်း
-    s = re.sub(r"\(\s+", "(", s)
-    s = re.sub(r"\s+\)", ")", s)
-
-    return s
-
-
-def is_header_or_noise_row(row_values: list[str]) -> bool:
-    joined = " ".join(row_values).strip()
-    if not joined:
+def is_header_or_noise(row):
+    """Table header အတန်းများနှင့် အမှိုက်အတန်းများကို ဖယ်ထုတ်ခြင်း"""
+    row_str = " ".join(row)
+    noise_keywords = ["စဉ်", "တိုင်းဒေသကြီး/", "ပြည်နယ်", "ဘဏ္ဍာရေးနှစ်", "သတ်မှတ်တန်ဖိုး", "နောက်ဆက်တွဲ"]
+    match_count = sum(1 for kw in noise_keywords if kw in row_str)
+    if match_count >= 2:
         return True
-
-    noise_keywords = [
-        "နောက်ဆက်တွဲ",
-        "ဘဏ္ဍာရေးနှစ်",
-        "မြေရောင်း/ဝယ်ခြင်းများအပေါ်",
-        "အခွန်စည်းကြပ်ရန်",
-        "နှုန်းထားများ",
-        "တစ်ဧက သတ်မှတ်တန်ဖိုး",
-        "တစ်စတုရန်းပေ သတ်မှတ်တန်ဖိုး",
-    ]
-    # စဉ် ကော်လံထဲတွင် ခေါင်းစဉ်စာသားရှည်များ ပါဝင်နေပါက ဖယ်ထုတ်ရန်
-    first_col = row_values[0].strip() if row_values else ""
-    if any(k in first_col for k in noise_keywords) and len(first_col) > 25:
+    if all(cell == "" for cell in row):
         return True
-
-    # ခေါင်းစဉ်တန်း ထပ်နေခြင်းကို ဖယ်ထုတ်ရန်
-    if first_col == "စဉ်" and "တိုင်းဒေသကြီး/ပြည်နယ်" in joined:
-        return True
-
     return False
 
+def normalize_row_length(row, target_len=11):
+    """PDF Table column အရေအတွက် လျော့နည်း/ပိုလျှံနေပါက 11 ခုဖြစ်အောင် ညှိခြင်း"""
+    if len(row) < target_len:
+        row.extend([""] * (target_len - len(row)))
+    elif len(row) > target_len:
+        row = row[:target_len]
+    return row
 
-def clean_dataframe(df: pd.DataFrame, fill_merged: bool = True) -> pd.DataFrame:
-    df_clean = df.copy().fillna("")
+def extract_with_pdfplumber(pdf_bytes, start_page, end_page):
+    """Digital/Text-based PDF များအတွက် ဇယားကွက်အတိအကျ ဆွဲထုတ်ခြင်း"""
+    all_rows = []
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        total_pages = len(pdf.pages)
+        end_p = min(end_page, total_pages)
+        
+        progress_bar = st.progress(0)
+        for i in range(start_page - 1, end_p):
+            page = pdf.pages[i]
+            tables = page.extract_tables()
+            
+            for table in tables:
+                for raw_row in table:
+                    cleaned_row = [clean_cell_text(c) for c in raw_row]
+                    if is_header_or_noise(cleaned_row):
+                        continue
+                    
+                    # အကယ်၍ Cell တစ်ခုတည်းမှာ လမ်းအမည် ၂ ခု သို့မဟုတ် ဈေးနှုန်း ၂ ခု Newline နဲ့ ကပ်နေပါက ခွဲထုတ်ရန်
+                    normalized = normalize_row_length(cleaned_row, len(TARGET_COLUMNS))
+                    all_rows.append(normalized)
+            
+            progress = (i - (start_page - 1) + 1) / (end_p - start_page + 1)
+            progress_bar.progress(progress)
+            
+    return all_rows
 
-    # Column နာမည်များကို သန့်စင်ခြင်း
-    cleaned_cols = [clean_myanmar_text(c) for c in df_clean.columns]
-    if len(cleaned_cols) == len(EXPECTED_COLUMNS):
-        df_clean.columns = EXPECTED_COLUMNS
-    else:
-        df_clean.columns = cleaned_cols
+def extract_with_ocr(pdf_bytes, start_page, end_page):
+    """Scanned/Image-based PDF များအတွက် Tesseract Myanmar OCR သုံးခြင်း"""
+    all_rows = []
+    images = convert_from_bytes(pdf_bytes, first_page=start_page, last_page=end_page, dpi=300)
+    progress_bar = st.progress(0)
+    
+    for idx, img in enumerate(images):
+        text = pytesseract.image_to_string(img, lang='mya')
+        lines = text.split('\n')
+        for line in lines:
+            line = line.strip()
+            if not line or any(kw in line for kw in ["နောက်ဆက်တွဲ", "ကျပ်ပြည့်", "ဘဏ္ဍာရေးနှစ်"]):
+                continue
+            # Tab သို့မဟုတ် အကွက်ခွဲ (|) ဖြင့် ခွဲထုတ်ခြင်း
+            parts = [clean_cell_text(p) for p in re.split(r'\s{2,}|\|', line)]
+            if len(parts) >= 2:
+                all_rows.append(normalize_row_length(parts, len(TARGET_COLUMNS)))
+        
+        progress_bar.progress((idx + 1) / len(images))
+        
+    return all_rows
 
-    # Cell တစ်ခုချင်းစီကို သန့်စင်ခြင်း
-    for col in df_clean.columns:
-        df_clean[col] = df_clean[col].map(clean_myanmar_text)
+def process_dataframe(rows, apply_ffill=True):
+    """ရရှိလာသော row များကို DataFrame အဖြစ်ပြောင်းပြီး Merged cells ပြန်ဖြည့်ခြင်း"""
+    df = pd.DataFrame(rows, columns=TARGET_COLUMNS)
+    
+    # ကွက်လပ်အားလုံးကို None အဖြစ်ပြောင်းပြီး ffill လုပ်ခြင်း
+    if apply_ffill:
+        for col in FFILL_COLS:
+            df[col] = df[col].replace("", pd.NA).ffill().fillna("")
+            
+    # လမ်းအမည်နှင့် တန်ဖိုး နှစ်ခုလုံး ဗလာဖြစ်နေသော အတန်းများကို ဖယ်ထုတ်ခြင်း
+    road_col = TARGET_COLUMNS[6]
+    acre_col = TARGET_COLUMNS[8]
+    sqft_col = TARGET_COLUMNS[9]
+    df = df[~((df[road_col] == "") & (df[acre_col] == "") & (df[sqft_col] == ""))]
+    
+    return df.reset_index(drop=True)
 
-    # Header / Noise row များ ဖယ်ရှားခြင်း
-    keep_mask = [
-        not is_header_or_noise_row(list(r))
-        for r in df_clean.itertuples(index=False, name=None)
-    ]
-    df_clean = df_clean[keep_mask].reset_index(drop=True)
+# ================= Streamlit UI =================
+st.set_page_config(page_title="Myanmar PDF to CSV Converter", layout="wide")
 
-    # Merged cell များကို အပေါ်တန်ဖိုးဖြင့် ဖြည့်ခြင်း (လိုအပ်သော ကော်လံများအတွက်)
-    if fill_merged and not df_clean.empty:
-        ffill_cols = [
-            c for c in ["စဉ်", "တိုင်းဒေသကြီး/ပြည်နယ်", "မြို့နယ်", "မြို့", "ရပ်ကွက်/ကျေးရွာ"]
-            if c in df_clean.columns
-        ]
-        for c in ffill_cols:
-            df_clean[c] = df_clean[c].replace("", pd.NA).ffill().fillna("")
+st.title("📄 မြန်မာ PDF to CSV Converter (No External AI API)")
+st.markdown("ပြင်ပ Vision API (Gemini/OpenAI) မသုံးဘဲ `pdfplumber` နှင့် `Tesseract Myanmar OCR` ဖြင့် အခမဲ့ ပြောင်းလဲပေးသည့် App ဖြစ်ပါသည်။")
 
-    return df_clean
+with st.sidebar:
+    st.header("⚙️ ဆက်တင်များ (Settings)")
+    extraction_mode = st.radio(
+        "Extraction Mode ရွေးချယ်ပါ:",
+        ["pdfplumber (Digital PDF ဇယားကွက်အတိအကျ)", "Tesseract OCR (Scanned PDF / ပုံအတွက်)"]
+    )
+    apply_ffill = st.checkbox("Merged Cells များကို အပေါ်အတန်းအတိုင်း အလိုအလျောက်ဖြည့်ရန် (Forward-Fill)", value=True)
+    
+    st.subheader("စာမျက်နှာ ရွေးချယ်မှု")
+    start_page = st.number_input("စတင်မည့် စာမျက်နှာ (Start Page)", min_value=1, value=1)
+    end_page = st.number_input("ပြီးဆုံးမည့် စာမျက်နှာ (End Page)", min_value=1, value=50)
 
+uploaded_file = st.file_uploader("PDF ဖိုင်ကို ဒီမှာ တင်ပါ (Upload PDF)", type=["pdf"])
 
-st.set_page_config(page_title="PDF Table to CSV Cleaner (No API)", layout="wide")
-st.title("📄 PDF ဇယားမှ CSV ပြောင်းစက်နှင့် စာသားသန့်စင်စနစ် (API မလို)")
-st.markdown(
-    "Gemini API မသုံးဘဲ `pdfplumber` ဖြင့် ထုတ်ယူခြင်း (သို့မဟုတ်) ရှိပြီးသား CSV ဖိုင်ကို သန့်စင်ပြီး CSV ထုတ်ပေးပါသည်။"
-)
-
-mode = st.radio(
-    "လုပ်ဆောင်မည့် နည်းလမ်းကို ရွေးပါ",
-    ["PDF ဖိုင်မှ တိုက်ရိုက်ထုတ်ယူပြီး သန့်စင်မည်", "ရှိပြီးသား CSV ဖိုင်ကို သန့်စင်မည်"],
-    horizontal=True,
-)
-
-fill_merged = st.checkbox(
-    "ကွက်လပ်/ပေါင်းထားသော Cell များကို အပေါ်မှတန်ဖိုးဖြင့် ဖြည့်မည် (Forward Fill)",
-    value=True,
-)
-
-if mode == "PDF ဖိုင်မှ တိုက်ရိုက်ထုတ်ယူပြီး သန့်စင်မည်":
-    uploaded_pdf = st.file_uploader("PDF ဖိုင် တင်ပါ", type=["pdf"])
-    if uploaded_pdf is not None:
-        pdf_bytes = uploaded_pdf.read()
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            total_pages = len(pdf.pages)
-            st.success(f"ဖိုင်တင်ပြီးပါပြီ။ စုစုပေါင်း စာမျက်နှာ: {total_pages}")
-
-            col1, col2 = st.columns(2)
-            with col1:
-                start_page = st.number_input(
-                    "စမည့် စာမျက်နှာ (Start Page)",
-                    min_value=1,
-                    max_value=total_pages,
-                    value=1,
-                )
-            with col2:
-                end_page = st.number_input(
-                    "ဆုံးမည့် စာမျက်နှာ (End Page)",
-                    min_value=start_page,
-                    max_value=total_pages,
-                    value=min(start_page + 10, total_pages),
-                )
-
-            if st.button("🚀 ထုတ်ယူပြီး CSV ပြောင်းမည်", type="primary"):
-                extracted_rows = []
-                progress_bar = st.progress(0)
-                status_text = st.empty()
-
-                pages_to_read = list(range(start_page - 1, end_page))
-                total_to_read = len(pages_to_read)
-
-                for idx, page_idx in enumerate(pages_to_read):
-                    page_num = page_idx + 1
-                    status_text.text(
-                        f"စာမျက်နှာ {page_num} ကို ဖတ်နေပါသည်... ({idx + 1}/{total_to_read})"
-                    )
-                    page = pdf.pages[page_idx]
-                    tables = page.extract_tables()
-
-                    for table in tables:
-                        for raw_row in table:
-                            if not raw_row:
-                                continue
-                            row_vals = [
-                                clean_myanmar_text(c) for c in raw_row
-                            ]
-                            if all(v == "" for v in row_vals):
-                                continue
-                            extracted_rows.append(row_vals)
-
-                    progress_bar.progress((idx + 1) / total_to_read)
-
-                if extracted_rows:
-                    max_cols = max(len(r) for r in extracted_rows)
-                    padded_rows = [
-                        r + [""] * (max_cols - len(r)) for r in extracted_rows
-                    ]
-                    if max_cols == len(EXPECTED_COLUMNS):
-                        raw_df = pd.DataFrame(padded_rows, columns=EXPECTED_COLUMNS)
-                    else:
-                        raw_df = pd.DataFrame(
-                            padded_rows,
-                            columns=[f"Column_{i+1}" for i in range(max_cols)],
-                        )
-
-                    final_df = clean_dataframe(raw_df, fill_merged=fill_merged)
-                    status_text.success(
-                        f"ပြီးစီးပါပြီ။ စုစုပေါင်း Row အရေအတွက်: {len(final_df)}"
-                    )
-                    st.dataframe(final_df, use_container_width=True)
-
-                    csv_bytes = final_df.to_csv(index=False).encode("utf-8-sig")
-                    st.download_button(
-                        label="📥 သန့်စင်ပြီး CSV ဖိုင် ဒေါင်းလုဒ်လုပ်မည်",
-                        data=csv_bytes,
-                        file_name=f"cleaned_p{start_page}_to_p{end_page}.csv",
-                        mime="text/csv",
-                    )
+if uploaded_file is not None:
+    pdf_bytes = uploaded_file.read()
+    
+    if st.button("🚀 CSV သို့ ပြောင်းလဲမည် (Convert Now)"):
+        with st.spinner("PDF ဖိုင်ကို ဖတ်ရှုပြီး ဇယားကွက်များ ခွဲထုတ်နေပါသည်..."):
+            try:
+                if "pdfplumber" in extraction_mode:
+                    rows = extract_with_pdfplumber(pdf_bytes, start_page, end_page)
                 else:
-                    st.error("ဇယားအဖြစ် ထုတ်ယူနိုင်သော စာသားများ မတွေ့ရှိပါ။")
-
-else:
-    uploaded_csv = st.file_uploader("သန့်စင်လိုသော CSV ဖိုင် တင်ပါ", type=["csv"])
-    if uploaded_csv is not None:
-        raw_df = pd.read_csv(uploaded_csv, dtype=str).fillna("")
-        st.info(f"CSV ဖိုင်ဖတ်ပြီးပါပြီ။ မူလ Row အရေအတွက်: {len(raw_df)}")
-
-        if st.button("🧹 CSV စာသားများကို သန့်စင်မည်", type="primary"):
-            final_df = clean_dataframe(raw_df, fill_merged=fill_merged)
-            st.success(f"သန့်စင်ပြီးပါပြီ။ လက်ကျန် Row အရေအတွက်: {len(final_df)}")
-            st.dataframe(final_df.head(100), use_container_width=True)
-
-            csv_bytes = final_df.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(
-                label="📥 သန့်စင်ပြီး CSV ဖိုင် ဒေါင်းလုဒ်လုပ်မည်",
-                data=csv_bytes,
-                file_name="cleaned_output.csv",
-                mime="text/csv",
-            )
+                    rows = extract_with_ocr(pdf_bytes, start_page, end_page)
+                
+                if not rows:
+                    st.warning("ဇယားကွက် အချက်အလက် မတွေ့ပါ။ အခြား Extraction Mode ကို ပြောင်းသုံးကြည့်ပါ။")
+                else:
+                    df = process_dataframe(rows, apply_ffill=apply_ffill)
+                    st.success(f"အောင်မြင်စွာ ပြောင်းလဲပြီးပါပြီ! စုစုပေါင်း အတန်း (Rows): {len(df)}")
+                    
+                    # App ပေါ်မှာ တိုက်ရိုက် ပြင်ဆင်နိုင်သော Editor
+                    st.subheader("🔍 ရလဒ်ကို စစ်ဆေး/ပြင်ဆင်ရန် (Preview & Edit)")
+                    edited_df = st.data_editor(df, num_rows="dynamic", use_container_width=True)
+                    
+                    # CSV Download (Excel မှာ မြန်မာစာမှန်စေရန် utf-8-sig သုံးထားပါသည်)
+                    csv_data = edited_df.to_csv(index=False).encode('utf-8-sig')
+                    st.download_button(
+                        label="📥 CSV ဖိုင် ဒေါင်းလုဒ်ဆွဲရန် (Download CSV)",
+                        data=csv_data,
+                        file_name=uploaded_file.name.replace(".pdf", "_converted.csv"),
+                        mime="text/csv"
+                    )
+            except Exception as e:
+                st.error(f"အမှားအယွင်း ဖြစ်ပေါ်ခဲ့ပါသည်: {e}")
