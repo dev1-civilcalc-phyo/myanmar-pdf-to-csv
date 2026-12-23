@@ -12,41 +12,51 @@ from typing import List
 
 # --- Page Config (Sidebar-free layout) ---
 st.set_page_config(
-    page_title="PDF to CSV OCR Converter (YGN Land Tax)",
+    page_title="PDF to CSV OCR Converter (YGN Apartment Tax)",
     layout="wide"
 )
 
-# --- Exact 11 Columns Definition ---
+# --- Exact 16 Columns Definition ---
 EXACT_COLUMNS = [
-    "စဉ်",
-    "တိုင်းဒေသကြီး/ပြည်နယ်",
+    "ID",
+    "တိုင်း/ပြည်နယ်",
     "မြို့နယ်",
-    "မြို့",
     "ရပ်ကွက်/ကျေးရွာ",
     "အမျိုးအစား",
-    "လမ်း",
+    "လမ်းအမည်",
     "လမ်းအမည်သတ်မှတ်ချက်",
-    "၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်ဧက သတ်မှတ်တန်ဖိုး",
-    "၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်စတုရန်းပေ သတ်မှတ်တန်ဖိုး",
-    "မှတ်ချက်",
+    "တိုက်ခန်းအမျိုးအစား",
+    "Apartment_Type",
+    "Road_Type",
+    "Location_Type",
+    "Floor_Position",
+    "Value_min",
+    "Value_max",
+    "Budget_Year",
+    "Remark",
 ]
 
 # --- Structured Output Schema ---
-class LandTaxRow(BaseModel):
-    serial_no: str = Field(default="", description="စဉ်")
-    region_state: str = Field(default="", description="တိုင်းဒေသကြီး/ပြည်နယ်")
+class ApartmentTaxRow(BaseModel):
+    row_id: str = Field(default="", description="ID")
+    region_state: str = Field(default="", description="တိုင်း/ပြည်နယ်")
     township: str = Field(default="", description="မြို့နယ်")
-    city: str = Field(default="", description="မြို့")
     ward_village: str = Field(default="", description="ရပ်ကွက်/ကျေးရွာ")
     category: str = Field(default="", description="အမျိုးအစား")
-    road_name: str = Field(default="", description="လမ်း")
+    road_name: str = Field(default="", description="လမ်းအမည်")
     road_status: str = Field(default="", description="လမ်းအမည်သတ်မှတ်ချက်")
-    rate_per_acre: str = Field(default="", description="၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်ဧက သတ်မှတ်တန်ဖိုး")
-    rate_per_sqft: str = Field(default="", description="၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်စတုရန်းပေ သတ်မှတ်တန်ဖိုး")
-    remark: str = Field(default="", description="မှတ်ချက်")
+    apartment_category: str = Field(default="", description="တိုက်ခန်းအမျိုးအစား (ဥပမာ- လူနေတိုက်ခန်း)")
+    apartment_type: str = Field(default="", description="Apartment_Type")
+    road_type: str = Field(default="", description="Road_Type (ဥပမာ- လမ်းတွင်း, လမ်းကျယ်, လမ်းမ)")
+    location_type: str = Field(default="", description="Location_Type")
+    floor_position: str = Field(default="", description="Floor_Position (ဥပမာ- မြေညီထပ်, ပထမထပ်)")
+    value_min: str = Field(default="", description="Value_min")
+    value_max: str = Field(default="", description="Value_max")
+    budget_year: str = Field(default="", description="Budget_Year (ဥပမာ- ၂၀၂၆-၂၀၂၇)")
+    remark: str = Field(default="", description="Remark")
 
 class PageTableData(BaseModel):
-    rows: List[LandTaxRow]
+    rows: List[ApartmentTaxRow]
 
 def pdf_page_to_pil(pdf_bytes: bytes, page_index: int, dpi: int = 200) -> Image.Image:
     """Convert a single PDF page to a high-res PIL Image for OCR."""
@@ -65,28 +75,34 @@ def extract_table_from_image(
     max_retries: int = 4,
     base_delay: float = 2.0,
 ) -> list[dict]:
-    """Use Gemini Vision to accurately OCR Burmese table with retry on 503/rate limits."""
+    """Use Gemini Vision to accurately OCR Burmese apartment tax table with retry on 503/rate limits."""
     prompt = """
-You are an expert OCR and data extraction system for Myanmar Unicode government land tax tables.
+You are an expert OCR and data extraction system for Myanmar Unicode government apartment tax valuation tables.
 Extract EVERY row from the table in this image into structured JSON.
 
 CRITICAL RULES:
 1. Extract text strictly in clean Myanmar Unicode (UTF-8).
-2. Unmerge vertically merged cells: If `serial_no`, `region_state`, `township`, `city`, or `ward_village` spans multiple road rows, REPEAT that value on every single corresponding row so no row is left blank where it inherits from above.
-3. Keep numbers exactly as shown in the table (Myanmar numerals or Arabic numerals with commas preserved).
-4. Do NOT include the table header row or page title rows as data rows.
-5. Keep all 11 fields mapped accurately to the image columns:
-   - serial_no: စဉ်
-   - region_state: တိုင်းဒေသကြီး/ပြည်နယ်
+2. Unmerge vertically merged cells: If `region_state` (တိုင်း/ပြည်နယ်), `township` (မြို့နယ်), `apartment_category` (တိုက်ခန်းအမျိုးအစား), or `budget_year` (Budget_Year) spans multiple road_type rows (e.g., လမ်းတွင်း, လမ်းကျယ်, လမ်းမ), REPEAT that value on every single corresponding row so no row is left blank where it inherits from above.
+3. For blank/empty cells that genuinely have no value in the table (such as ID, ward_village, category, road_name, road_status, apartment_type, location_type, value_min, remark), leave them as empty strings "".
+4. Keep numbers exactly as shown in the table (Myanmar numerals preserved accurately). Do NOT confuse Myanmar digits with Lao/Thai or other scripts.
+5. Do NOT include the table header row, page numbers, unit text (e.g., ကျပ်ပြည့်), or page title rows as data rows.
+6. Map all 16 fields accurately to the image columns:
+   - row_id: ID
+   - region_state: တိုင်း/ပြည်နယ်
    - township: မြို့နယ်
-   - city: မြို့
    - ward_village: ရပ်ကွက်/ကျေးရွာ
    - category: အမျိုးအစား
-   - road_name: လမ်း
+   - road_name: လမ်းအမည်
    - road_status: လမ်းအမည်သတ်မှတ်ချက်
-   - rate_per_acre: ၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်ဧက သတ်မှတ်တန်ဖိုး
-   - rate_per_sqft: ၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ်အတွက် တစ်စတုရန်းပေ သတ်မှတ်တန်ဖိုး
-   - remark: မှတ်ချက်
+   - apartment_category: တိုက်ခန်းအမျိုးအစား
+   - apartment_type: Apartment_Type
+   - road_type: Road_Type
+   - location_type: Location_Type
+   - floor_position: Floor_Position
+   - value_min: Value_min
+   - value_max: Value_max
+   - budget_year: Budget_Year
+   - remark: Remark
 """
     last_err = None
     for attempt in range(max_retries):
@@ -106,17 +122,22 @@ CRITICAL RULES:
             mapped_rows = []
             for r in rows:
                 mapped_rows.append({
-                    EXACT_COLUMNS[0]: r.get("serial_no", ""),
+                    EXACT_COLUMNS[0]: r.get("row_id", ""),
                     EXACT_COLUMNS[1]: r.get("region_state", ""),
                     EXACT_COLUMNS[2]: r.get("township", ""),
-                    EXACT_COLUMNS[3]: r.get("city", ""),
-                    EXACT_COLUMNS[4]: r.get("ward_village", ""),
-                    EXACT_COLUMNS[5]: r.get("category", ""),
-                    EXACT_COLUMNS[6]: r.get("road_name", ""),
-                    EXACT_COLUMNS[7]: r.get("road_status", ""),
-                    EXACT_COLUMNS[8]: r.get("rate_per_acre", ""),
-                    EXACT_COLUMNS[9]: r.get("rate_per_sqft", ""),
-                    EXACT_COLUMNS[10]: r.get("remark", ""),
+                    EXACT_COLUMNS[3]: r.get("ward_village", ""),
+                    EXACT_COLUMNS[4]: r.get("category", ""),
+                    EXACT_COLUMNS[5]: r.get("road_name", ""),
+                    EXACT_COLUMNS[6]: r.get("road_status", ""),
+                    EXACT_COLUMNS[7]: r.get("apartment_category", ""),
+                    EXACT_COLUMNS[8]: r.get("apartment_type", ""),
+                    EXACT_COLUMNS[9]: r.get("road_type", ""),
+                    EXACT_COLUMNS[10]: r.get("location_type", ""),
+                    EXACT_COLUMNS[11]: r.get("floor_position", ""),
+                    EXACT_COLUMNS[12]: r.get("value_min", ""),
+                    EXACT_COLUMNS[13]: r.get("value_max", ""),
+                    EXACT_COLUMNS[14]: r.get("budget_year", ""),
+                    EXACT_COLUMNS[15]: r.get("remark", ""),
                 })
             return mapped_rows
 
@@ -132,8 +153,8 @@ CRITICAL RULES:
     raise last_err
 
 # --- Main UI ---
-st.title("📄 PDF to CSV OCR App (မြန်မာစာ ဇယားကွက်ပြောင်းစနစ်)")
-st.markdown("ပုံ/PDF ဇယားများမှ အောက်ပါ Column **(၁၁) ခု** အတိအကျဖြင့် CSV ဖိုင်ထုတ်ယူနိုင်ပါသည်။")
+st.title("📄 PDF to CSV OCR App (လူနေတိုက်ခန်း အခွန်နှုန်းထား ဇယားပြောင်းစနစ်)")
+st.markdown("၂၀၂၆-၂၀၂၇ ဘဏ္ဍာရေးနှစ် လူနေတိုက်ခန်း PDF ဇယားများမှ Column **(၁၆) ခု** အတိအကျဖြင့် CSV ဖိုင်ထုတ်ယူနိုင်ပါသည်။")
 
 col_api, col_dpi = st.columns([3, 1])
 with col_api:
@@ -141,7 +162,7 @@ with col_api:
 with col_dpi:
     dpi = st.selectbox("ပုံအရည်အသွေး (DPI)", [150, 200, 250], index=1)
 
-uploaded_file = st.file_uploader("PDF ဖိုင်တင်ပါ (ဥပမာ- YGN-1-849_compressed.pdf)", type=["pdf"])
+uploaded_file = st.file_uploader("PDF ဖိုင်တင်ပါ (ဥပမာ- ရန်ကုန်တိုင်းဒေသကြီး-851-903.pdf)", type=["pdf"])
 
 if uploaded_file is not None:
     pdf_bytes = uploaded_file.read()
@@ -202,6 +223,6 @@ if uploaded_file is not None:
                 st.download_button(
                     label="📥 CSV ဖိုင် ဒေါင်းလုဒ်ဆွဲရန်",
                     data=csv_bytes,
-                    file_name=f"YGN_land_tax_p{start_page}_to_p{end_page}.csv",
+                    file_name=f"YGN_apartment_tax_p{start_page}_to_p{end_page}.csv",
                     mime="text/csv",
                 )
